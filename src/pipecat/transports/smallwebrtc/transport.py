@@ -508,6 +508,11 @@ class SmallWebRTCClient:
         Returns:
             True if the audio frame was written successfully, False otherwise.
         """
+        # The pipeline emits audio as soon as it starts. The peer is often still
+        # completing ICE then, and treating those frames as failed writes cancels
+        # the call before the realtime model can speak.
+        if not self.is_connected:
+            return True
         if self._can_send() and self._audio_output_track:
             await self._audio_output_track.add_audio_bytes(frame.audio)
             return True

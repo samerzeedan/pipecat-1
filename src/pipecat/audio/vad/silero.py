@@ -11,12 +11,18 @@ which can detect voice activity in audio streams with high accuracy.
 Supports 8kHz and 16kHz sample rates.
 """
 
+import threading
 from typing import cast
 
 import numpy as np
 from loguru import logger
 
 from pipecat.audio.vad.vad_analyzer import VADAnalyzer, VADParams, VADState
+
+# InferenceSession construction dominates first-load cost. Share sessions across
+# analyzer instances; each SileroOnnxModel still keeps its own recurrent state.
+_ONNX_SESSION_CACHE: dict[tuple[str, bool], "onnxruntime.InferenceSession"] = {}
+_ONNX_SESSION_LOCK = threading.Lock()
 
 # Model state resets.
 #
@@ -62,17 +68,23 @@ class SileroOnnxModel:
             path: Path to the ONNX model file.
             force_onnx_cpu: Whether to force CPU execution provider.
         """
-        opts = onnxruntime.SessionOptions()
-        opts.inter_op_num_threads = 1
-        opts.intra_op_num_threads = 1
+        cache_key = (str(path), bool(force_onnx_cpu))
+        with _ONNX_SESSION_LOCK:
+            session = _ONNX_SESSION_CACHE.get(cache_key)
+            if session is None:
+                opts = onnxruntime.SessionOptions()
+                opts.inter_op_num_threads = 1
+                opts.intra_op_num_threads = 1
 
-        if force_onnx_cpu and "CPUExecutionProvider" in onnxruntime.get_available_providers():
-            self.session = onnxruntime.InferenceSession(
-                path, providers=["CPUExecutionProvider"], sess_options=opts
-            )
-        else:
-            self.session = onnxruntime.InferenceSession(path, sess_options=opts)
+                if force_onnx_cpu and "CPUExecutionProvider" in onnxruntime.get_available_providers():
+                    session = onnxruntime.InferenceSession(
+                        path, providers=["CPUExecutionProvider"], sess_options=opts
+                    )
+                else:
+                    session = onnxruntime.InferenceSession(path, sess_options=opts)
+                _ONNX_SESSION_CACHE[cache_key] = session
 
+        self.session = session
         self.reset_states()
         self.sample_rates = [8000, 16000]
 

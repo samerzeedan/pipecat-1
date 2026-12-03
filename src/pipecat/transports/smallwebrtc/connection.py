@@ -23,7 +23,104 @@ from pydantic import BaseModel, TypeAdapter
 
 from pipecat.utils.base_object import BaseObject
 
+def _install_ice_host_filter() -> None:
+    """Drop virtual-adapter addresses before ICE gathers host candidates.
+
+    The Hyper-V/WSL vEthernet address is not a path a browser can finish, so
+    those adapters are skipped. On Windows, 127.0.0.1 is gathered as well as
+    the LAN address so a browser on this machine still has a candidate.
+    """
+    import ipaddress
+
+    import aioice.ice as aioice_ice
+    import ifaddr
+
+    if getattr(aioice_ice.get_host_addresses, "_dograh_filtered", False):
+        return
+
+    markers = (
+        "vethernet",
+        "hyper-v",
+        "wsl",
+        "virtualbox",
+        "vmware",
+        "docker",
+        "bluetooth",
+        "loopback",
+        "teredo",
+        "isatap",
+    )
+
+    def display_name(adapter_name: str) -> str:
+        if os.name != "nt" or not adapter_name.startswith("{"):
+            return adapter_name
+        try:
+            import winreg
+
+            path = (
+                "SYSTEM\\CurrentControlSet\\Control\\Network"
+                "\\{4D36E972-E325-11CE-BFC1-08002BE10318}\\"
+                + adapter_name
+                + "\\Connection"
+            )
+            with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, path) as key:
+                return str(winreg.QueryValueEx(key, "Name")[0])
+        except OSError:
+            return adapter_name
+
+    original = aioice_ice.get_host_addresses
+
+    def filtered(use_ipv4: bool, use_ipv6: bool) -> list[str]:
+        kept: list[str] = []
+        skipped: list[str] = []
+        for adapter in ifaddr.get_adapters():
+            name = display_name(adapter.name)
+            virtual = any(marker in name.lower() for marker in markers)
+            for ip in adapter.ips:
+                addr = ip.ip if isinstance(ip.ip, str) else ip.ip[0]
+                if not isinstance(addr, str):
+                    continue
+                ipv4 = ":" not in addr
+                if ipv4 and not use_ipv4:
+                    continue
+                if not ipv4 and not use_ipv6:
+                    continue
+                if addr in ("127.0.0.1", "::1"):
+                    continue
+                try:
+                    parsed = ipaddress.ip_address(addr)
+                    link_local = parsed.is_link_local
+                except ValueError:
+                    link_local = False
+                if virtual or link_local:
+                    skipped.append(f"{addr} ({name})")
+                    continue
+                kept.append(addr)
+        # A machine whose only address is virtual must still be able to gather.
+        chosen = list(kept or original(use_ipv4, use_ipv6))
+        # Same-machine browsers can reach loopback. It is an additional
+        # candidate; the LAN address stays in the list.
+        if os.name == "nt" and use_ipv4 and "127.0.0.1" not in chosen:
+            chosen.append("127.0.0.1")
+        logger.info(f"ICE host addresses {chosen}; skipped {skipped}")
+        # #region agent log
+        try:
+            with open(r"c:\Users\User\Documents\dograhnew\.cursor\debug-28ce92.log", "a", encoding="utf-8") as fh:
+                fh.write(
+                    '{"sessionId":"28ce92","hypothesisId":"H-ice","location":"connection.py:ice-filter","message":"filtered host candidates","data":{"kept":%s,"skipped":%s},"timestamp":%d}\n'
+                    % (json.dumps(chosen), json.dumps(skipped), int(time.time() * 1000))
+                )
+        except OSError:
+            pass
+        # #endregion
+        return chosen
+
+    filtered._dograh_filtered = True  # type: ignore[attr-defined]
+    aioice_ice.get_host_addresses = filtered
+
+
 try:
+    _install_ice_host_filter()
     import aiortc.rtcsctptransport as _sctp_transport
     from aiortc import (
         RTCBundlePolicy,
@@ -78,6 +175,62 @@ _sctp_max_chunk_size = int(
 )
 _sctp_transport.USERDATA_MAX_LENGTH = _sctp_max_chunk_size
 logger.debug(f"[SCTP] USERDATA_MAX_LENGTH set to {_sctp_max_chunk_size}")
+
+
+def _install_dtls_record_framing() -> None:
+    """Send each DTLS record in its own datagram.
+
+    aiortc reads 1500 bytes from the OpenSSL memory BIO and sends that slice
+    as one UDP packet. A handshake flight is several records and is longer
+    than 1500 bytes, so the slice ends in the middle of a record. The peer
+    never answers, ICE stays completed, and connectionState stays
+    "connecting".
+    """
+    from OpenSSL import SSL
+
+    from aiortc.rtcdtlstransport import RTCDtlsTransport
+
+    if getattr(RTCDtlsTransport._write_ssl, "_dograh_dtls_records", False):
+        return
+
+    async def _write_ssl(self) -> None:
+        parts: list[bytes] = []
+        try:
+            while True:
+                data = self._ssl.bio_read(65535)
+                if not data:
+                    break
+                parts.append(data)
+        except SSL.Error:
+            pass
+        blob = b"".join(parts)
+        offset = 0
+        while offset + 13 <= len(blob):
+            record_len = int.from_bytes(blob[offset + 11 : offset + 13], "big")
+            total = 13 + record_len
+            # The certificate flight is larger than one datagram. Once the
+            # length field no longer describes a single record, the bytes
+            # still left are the rest of that flight and have to go out
+            # together; dropping them leaves the handshake in connecting.
+            if record_len > 16384 or offset + total > len(blob):
+                record = blob[offset:]
+                offset = len(blob)
+            else:
+                record = blob[offset : offset + total]
+                offset += total
+            if not record:
+                break
+            await self.transport._send(record)
+            self._RTCDtlsTransport__tx_bytes += len(record)
+            self._RTCDtlsTransport__tx_packets += 1
+            if offset >= len(blob):
+                break
+
+    _write_ssl._dograh_dtls_records = True  # type: ignore[attr-defined]
+    RTCDtlsTransport._write_ssl = _write_ssl
+
+
+_install_dtls_record_framing()
 
 SIGNALLING_TYPE = "signalling"
 AUDIO_TRANSCEIVER_INDEX = 0
@@ -401,6 +554,24 @@ class SmallWebRTCConnection(BaseObject):
             logger.debug(
                 f"ICE connection state is {self._pc.iceConnectionState}, connection is {self._pc.connectionState}"
             )
+            # #region agent log
+            try:
+                with open(
+                    r"c:\Users\User\Documents\dograhnew\.cursor\debug-28ce92.log",
+                    "a",
+                    encoding="utf-8",
+                ) as fh:
+                    fh.write(
+                        '{"sessionId":"28ce92","hypothesisId":"H-ice","location":"connection.py:ice-state","message":"ice state","data":{"ice":"%s","connection":"%s"},"timestamp":%d}\n'
+                        % (
+                            self._pc.iceConnectionState,
+                            self._pc.connectionState,
+                            int(time.time() * 1000),
+                        )
+                    )
+            except OSError:
+                pass
+            # #endregion
 
         @self._pc.on("icegatheringstatechange")
         async def on_icegatheringstatechange():
